@@ -18,6 +18,11 @@ from tqdm import tqdm
 from urllib.parse import urlparse
 from datetime import datetime
 
+try:
+    from utils.url_normalize import normalize_url, dedup_key
+except ImportError:
+    from url_normalize import normalize_url, dedup_key
+
 # Setup logging
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
@@ -69,10 +74,22 @@ def ping_supabase_table(
         return None
 
 
+def fetch_existing_url_keys(client: SupabaseClient, table_name: str) -> set:
+    """Dedup keys of every URL in the table; paged because Supabase caps a select at 1,000 rows."""
+    keys, page = set(), 1000
+    for start in range(0, 1_000_000, page):
+        rows = client.table(table_name).select("url").order("id").range(start, start + page - 1).execute().data
+        keys.update(dedup_key(r["url"]) for r in rows if r.get("url"))
+        if len(rows) < page:
+            return keys
+    return keys
+
+
 def process_notion_item(item: Dict[str, Any], config_name: str) -> Dict[str, Any]:
     """Extracts relevant data from a Notion item for the 'scrape' table."""
     properties = item["properties"]
     url = properties.get("URL", {}).get("url")
+    url = normalize_url(url) if url else url
     domain = urlparse(url).netloc if url else None
 
     notion_date = properties.get("Date", {}).get("date", {}).get("start")
@@ -89,11 +106,8 @@ def process_notion_item(item: Dict[str, Any], config_name: str) -> Dict[str, Any
     }
 
     if config_name == "papers":
-        data["authors"] = (
-            properties.get("Authors", {})
-            .get("rich_text", [{}])[0]
-            .get("plain_text", "")
-        )
+        rich = properties.get("Authors", {}).get("rich_text") or []
+        data["authors"] = "".join(part.get("plain_text", "") for part in rich) or None
     return data
 
 def update_notion_status_to_uploaded(page_ids: List[str]) -> None:
@@ -131,18 +145,26 @@ def sync_new_items(config: Dict[str, Any]) -> int:
         logger.info(f"No new items found for '{config['name']}'.")
         return 0
 
+    existing_keys = fetch_existing_url_keys(supabase, table_name)
     data_to_insert = []
     page_ids_to_update = []
     for item in response["results"]:
-        data_to_insert.append(process_notion_item(item, table_name))
+        row = process_notion_item(item, config["name"])
         page_ids_to_update.append(item["id"])
+        key = dedup_key(row["url"]) if row["url"] else None
+        if key and key in existing_keys:
+            continue
+        if key:
+            existing_keys.add(key)
+        data_to_insert.append(row)
 
     # Transactional Block: only update Notion if Supabase insert succeeds.
     try:
         logger.info(
             f"Inserting {len(data_to_insert)} new items into Supabase table '{table_name}'."
         )
-        supabase.table(table_name).upsert(data_to_insert).execute()
+        if data_to_insert:
+            supabase.table(table_name).upsert(data_to_insert, on_conflict="url", ignore_duplicates=True).execute()
 
         logger.info(
             f"Updating {len(page_ids_to_update)} items in Notion to 'Uploaded'."

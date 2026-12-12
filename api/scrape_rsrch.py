@@ -58,9 +58,11 @@ def fetch_rsrch_links(limit: int = None) -> List[Dict[str, Any]]:
             if limit:
                 entries = entries[:limit]
 
+            from utils.url_normalize import normalize_url
+
             links = []
             for entry in entries:
-                url = entry.get("url", "")
+                url = normalize_url(entry.get("url", ""))
                 if not url:
                     continue
 
@@ -86,24 +88,14 @@ def fetch_rsrch_links(limit: int = None) -> List[Dict[str, Any]]:
         return []
 
 
-def get_existing_urls_from_supabase() -> Set[str]:
-    """
-    Fetches all existing URLs from Supabase 'scrape' table.
-    """
-    from utils.notion_supabase_sync import supabase_client
+def get_existing_url_keys_from_supabase() -> Set[str]:
+    """Dedup keys of every URL already in the 'scrape' table."""
+    from utils.notion_supabase_sync import supabase_client, fetch_existing_url_keys
 
-    existing_urls = set()
-    try:
-        logger.info("Fetching existing URLs from 'scrape' table...")
-        response = supabase_client.table("scrape").select("url").execute()
-        for item in response.data:
-            if item.get("url"):
-                existing_urls.add(item["url"])
-        logger.info(f"Found {len(existing_urls)} existing URLs in Supabase")
-        return existing_urls
-    except Exception as e:
-        logger.error(f"Error fetching existing URLs from Supabase: {e}")
-        return set()
+    logger.info("Fetching existing URLs from 'scrape' table...")
+    keys = fetch_existing_url_keys(supabase_client, "scrape")
+    logger.info(f"Found {len(keys)} existing URLs in Supabase")
+    return keys
 
 
 def categorize_and_sync_links(unique_links: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -131,9 +123,8 @@ def categorize_and_sync_links(unique_links: List[Dict[str, Any]]) -> Dict[str, A
         logger.info(
             f"Inserting {len(items_to_insert)} new items into 'scrape' table..."
         )
-        # This performs an "INSERT...ON CONFLICT DO NOTHING"
         supabase_client.table("scrape").upsert(
-            items_to_insert, on_conflict="url"
+            items_to_insert, on_conflict="url", ignore_duplicates=True
         ).execute()
 
         stats["items_synced"] = len(items_to_insert)
@@ -158,13 +149,17 @@ def run_scrape_and_sync(limit: int = 1000) -> Dict[str, Any]:
                 f"Only {len(scraped_links)} entries scraped — site format may have changed"
             )
 
-        existing_urls = get_existing_urls_from_supabase()
+        from utils.url_normalize import dedup_key
+
+        # Raising here (rather than treating the table as empty) avoids re-inserting everything.
+        existing_keys = get_existing_url_keys_from_supabase()
 
         unique_links = []
         duplicate_count = 0
         for link in scraped_links:
-            url = link.get("url")
-            if url and url not in existing_urls:
+            key = dedup_key(link.get("url", ""))
+            if key and key not in existing_keys:
+                existing_keys.add(key)
                 unique_links.append(link)
             else:
                 duplicate_count += 1
@@ -177,7 +172,7 @@ def run_scrape_and_sync(limit: int = 1000) -> Dict[str, Any]:
         result = {
             "status": "success",
             "total_scraped": len(scraped_links),
-            "total_existing_in_db": len(existing_urls),
+            "total_existing_in_db": len(existing_keys) - len(unique_links),
             "total_duplicates": duplicate_count,
             "total_unique": len(unique_links),
             "sync_stats": sync_stats,
