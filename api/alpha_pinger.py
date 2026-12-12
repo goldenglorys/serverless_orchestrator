@@ -43,57 +43,49 @@ class handler(BaseHTTPRequestHandler):
         sync_stats = {"papers_synced": 0, "links_synced": 0}
         try:
             sync_stats = sync_data()
-            total_synced = sync_stats["papers_synced"] + sync_stats["links_synced"]
-            send_telegram_message(
-                f"✅ Notion to Supabase Sync Completed\n\n"
-                f"📊 Sync Statistics:\n"
-                f"  • Papers synced: {sync_stats['papers_synced']}\n"
-                f"  • Links synced: {sync_stats['links_synced']}\n"
-                f"  • Total synced: {total_synced}"
-            )
         except Exception as e:
-            logging.error(f"Critical error during data sync: {e}")
+            logging.error(f"Notion sync failed: {e}")
             sync_status = "error"
-            send_telegram_message(f"❌ CRITICAL: Notion to Supabase sync failed. Error: {e}")
 
-        # 2. rsrch.space scrape
+        # 2. Reading list scrape (ishanshah.me/reading)
         scrape_rsrch_stats = {"status": "not_run"}
         try:
-            logging.info("Starting rsrch.space scraping process...")
             scrape_rsrch_stats = run_scrape_and_sync(limit=1000)
-            logging.info(f"rsrch.space scraping completed: {scrape_rsrch_stats.get('status')}")
         except Exception as e:
-            logging.error(f"Error during rsrch.space scraping: {e}")
+            logging.error(f"Reading list scrape failed: {e}")
             scrape_rsrch_stats = {"status": "error", "error": str(e)}
 
         # 3. Chinese Frontier scrape
         chinese_frontier_stats = {"status": "not_run"}
         try:
-            logging.info("Starting Chinese Frontier scraping process...")
             chinese_frontier_stats = sync_chinese_frontier()
-            logging.info(f"Chinese Frontier scraping completed: {chinese_frontier_stats.get('status')}")
         except Exception as e:
-            logging.error(f"Error during Chinese Frontier scraping: {e}")
+            logging.error(f"Chinese Frontier scrape failed: {e}")
             chinese_frontier_stats = {"status": "error", "error": str(e)}
 
-        # 4. Combined summary message
+        # Single combined notification
         rs = scrape_rsrch_stats
         cf = chinese_frontier_stats
-        summary = (
-            f"📋 Scrape Pipeline Summary\n\n"
-            f"🔗 rsrch space\n"
-            f"  • Scraped: {rs.get('total_scraped', '—')}\n"
-            f"  • New inserted: {rs.get('sync_stats', {}).get('items_synced', '—')}\n\n"
-            f"🐉 Chinese Frontier\n"
-            f"  • Scraped: {cf.get('scraped', '—')}\n"
-            f"  • New inserted: {cf.get('inserted', '—')}\n"
-            f"  • Duplicates skipped: {cf.get('duplicates', '—')}"
-        )
+        ns = sync_stats
+        errors = []
+        if sync_status == "error":
+            errors.append("Notion sync")
         if rs.get("status") == "error":
-            summary += f"\n\n⚠️ rsrch.space error: {rs.get('error')}"
+            errors.append("Reading list")
         if cf.get("status") == "error":
-            summary += f"\n\n⚠️ Chinese Frontier error: {cf.get('error')}"
-        send_telegram_message(summary)
+            errors.append("Chinese Frontier")
+
+        msg = (
+            f"Alpha sync done\n"
+            f"Notion: {ns.get('papers_synced', 0)}p {ns.get('links_synced', 0)}l | "
+            f"Reading: +{rs.get('sync_stats', {}).get('items_synced', 0)}/{rs.get('total_scraped', 0)} | "
+            f"CN: +{cf.get('inserted', 0)}/{cf.get('scraped', 0)}"
+        )
+        if errors:
+            msg += f"\nFailed: {', '.join(errors)}"
+        if rs.get("warning"):
+            msg += f"\n⚠ {rs['warning']}"
+        send_telegram_message(msg)
 
         self.send_response(200)
         self.send_header("Content-type", "application/json")

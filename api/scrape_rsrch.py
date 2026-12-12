@@ -1,5 +1,6 @@
 import logging
 import json
+import random
 from http.server import BaseHTTPRequestHandler
 from typing import List, Dict, Any, Set
 from dotenv import load_dotenv
@@ -15,76 +16,73 @@ load_dotenv()
 
 def fetch_rsrch_links(limit: int = None) -> List[Dict[str, Any]]:
     """
-    Fetches links from rsrch.space and extracts structured data.
-    Set limit=None to fetch ALL links, or specify a number to limit.
-    Default is None (no limit).
+    Fetches links from ishanshah.me/reading (formerly rsrch.space).
+    Extracts structured data from the Next.js SSR payload.
     """
     import httpx
-    from bs4 import BeautifulSoup
 
-    if limit is None:
-        logger.info(f"Fetching ALL links from rsrch.space...")
-    else:
-        logger.info(f"Fetching top {limit} links from rsrch.space...")
+    logger.info("Fetching links from ishanshah.me/reading...")
 
     try:
         response = httpx.get(
-            "https://rsrch.space/", timeout=30.0, follow_redirects=True
+            "https://www.ishanshah.me/reading", timeout=60.0, follow_redirects=True
         )
         response.raise_for_status()
 
-        soup = BeautifulSoup(response.text, "html.parser")
+        html = response.text
+        scripts = re.findall(
+            r'<script>self\.__next_f\.push\(\[1,"(.*?)"\]\)</script>', html, re.DOTALL
+        )
 
-        # Find all link elements
-        links = []
-        link_elements = soup.find_all("a", href=True)
-
-        # Get current date in YYYY-MM-DD format
-        current_date = datetime.now().strftime("%Y-%m-%d")
-
-        # Process with or without limit
-        elements_to_process = link_elements if limit is None else link_elements[:limit]
-
-        for a_tag in elements_to_process:
-            href = a_tag.get("href", "")
-
-            # Skip internal navigation links and empty hrefs
-            if not href or href.startswith("#") or href.startswith("/"):
+        for content in scripts:
+            if "notion_timestamp" not in content:
                 continue
 
-            # Skip the favicon URLs
-            if "favicon" in href.lower() or "icon" in href.lower():
+            decoded = json.loads('"' + content + '"')
+            arr_start = decoded.find('[{"url":"')
+            if arr_start < 0:
                 continue
 
-            # Filter out ishanshah.me
-            if "ishanshah.me" in href:
+            bracket_count = 0
+            for j in range(arr_start, len(decoded)):
+                if decoded[j] == "[":
+                    bracket_count += 1
+                elif decoded[j] == "]":
+                    bracket_count -= 1
+                    if bracket_count == 0:
+                        entries = json.loads(decoded[arr_start : j + 1])
+                        break
+            else:
                 continue
 
-            # Extract title (text content of the link)
-            title = a_tag.get_text(strip=True)
+            if limit:
+                entries = entries[:limit]
 
-            # Skip if no title
-            if not title:
-                continue
+            links = []
+            for entry in entries:
+                url = entry.get("url", "")
+                if not url:
+                    continue
 
-            # Extract domain
-            domain_match = re.search(r"https?://([^/]+)", href)
-            domain = domain_match.group(1) if domain_match else ""
+                domain_match = re.search(r"https?://([^/]+)", url)
+                domain = domain_match.group(1).replace("www.", "") if domain_match else ""
 
-            links.append(
-                {
-                    "url": href,
-                    "title": title,
-                    "date": current_date,  # Use current date
+                ts = entry.get("notion_timestamp", "")
+                links.append({
+                    "url": url,
+                    "title": entry.get("title", ""),
+                    "date": ts[:10] if ts else datetime.now().strftime("%Y-%m-%d"),
                     "domain": domain,
-                }
-            )
+                })
 
-        logger.info(f"Extracted {len(links)} links from rsrch.space")
-        return links
+            logger.info(f"Extracted {len(links)} links from ishanshah.me/reading")
+            return links
+
+        logger.error("Could not find entries in page payload")
+        return []
 
     except Exception as e:
-        logger.error(f"Error fetching rsrch.space: {e}")
+        logger.error(f"Error fetching ishanshah.me/reading: {e}")
         return []
 
 
@@ -120,10 +118,8 @@ def categorize_and_sync_links(unique_links: List[Dict[str, Any]]) -> Dict[str, A
             "title": link.get("title"),
             "url": link.get("url"),
             "domain": link.get("domain"),
-            "original_date": link.get(
-                "date"
-            ),  # This is already the current date from the fetch function
-            "authors": None,  # No authors from rsrch.space
+            "original_date": link.get("date"),
+            "authors": None,
         }
         items_to_insert.append(item_data)
 
@@ -148,51 +144,22 @@ def categorize_and_sync_links(unique_links: List[Dict[str, Any]]) -> Dict[str, A
 
     return stats
 
-def send_sync_notification(
-    stats: Dict[str, Any], total_scraped: int, total_duplicates: int
-):
-    """
-    Sends a Telegram notification with sync statistics.
-    """
-    from utils.notify import send_telegram_message
-
-    message = f"""🔄 rsrch space Sync Completed
-
-📊 Scraping Stats:
-  • Links Scraped: {total_scraped}
-  • Duplicates Found: {total_duplicates}
-
-✅ New Items Inserted: {stats.get('items_synced', 0)}
-❌ Failed Inserts: {stats.get('items_failed', 0)}
-"""
-    try:
-        send_telegram_message(message)
-        logger.info("Telegram notification sent successfully")
-    except Exception as e:
-        logger.error(f"Error sending Telegram notification: {e}")
-
-
 def run_scrape_and_sync(limit: int = 1000) -> Dict[str, Any]:
     """
-    Main function to run the scraping and syncing process.
-    Can be called from other modules.
-
-    Args:
-        limit: Maximum number of links to fetch (default: 1000)
-
-    Returns:
-        Dict with scraping and sync statistics
+    Scrape ishanshah.me/reading and sync new links to Supabase.
     """
     try:
-        logger.info("Starting rsrch.space scraping and sync process...")
+        logger.info("Starting reading list scrape and sync...")
 
-        # Step 1: Fetch links from rsrch.space (with or without limit)
         scraped_links = fetch_rsrch_links(limit=limit)
 
-        # Step 2: Get existing URLs from Supabase
+        if len(scraped_links) < 100:
+            logger.warning(
+                f"Only {len(scraped_links)} entries scraped — site format may have changed"
+            )
+
         existing_urls = get_existing_urls_from_supabase()
 
-        # Step 3: Filter duplicates
         unique_links = []
         duplicate_count = 0
         for link in scraped_links:
@@ -202,18 +169,12 @@ def run_scrape_and_sync(limit: int = 1000) -> Dict[str, Any]:
             else:
                 duplicate_count += 1
 
-        logger.info(
-            f"Found {len(unique_links)} unique links, {duplicate_count} duplicates"
-        )
+        logger.info(f"{len(unique_links)} new, {duplicate_count} duplicates")
 
-        # Step 4: Categorize and sync to Supabase
+        random.shuffle(unique_links)
         sync_stats = categorize_and_sync_links(unique_links)
 
-        # Step 5: Send Telegram notification
-        send_sync_notification(sync_stats, len(scraped_links), duplicate_count)
-
-        # Return statistics
-        return {
+        result = {
             "status": "success",
             "total_scraped": len(scraped_links),
             "total_existing_in_db": len(existing_urls),
@@ -221,6 +182,9 @@ def run_scrape_and_sync(limit: int = 1000) -> Dict[str, Any]:
             "total_unique": len(unique_links),
             "sync_stats": sync_stats,
         }
+        if len(scraped_links) < 100:
+            result["warning"] = "low scrape count — site format may have changed"
+        return result
 
     except Exception as e:
         logger.error(f"Error in scrape_rsrch process: {e}")
@@ -228,7 +192,7 @@ def run_scrape_and_sync(limit: int = 1000) -> Dict[str, Any]:
 
 
 class handler(BaseHTTPRequestHandler):
-    """Handler for scraping rsrch.space and syncing to Supabase."""
+    """Handler for scraping ishanshah.me/reading and syncing to Supabase."""
 
     def do_GET(self) -> None:
         """Handle GET requests."""
